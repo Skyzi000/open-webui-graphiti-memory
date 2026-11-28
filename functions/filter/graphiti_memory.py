@@ -4,7 +4,7 @@ author: Skyzi000
 description: Temporal knowledge graph-based memory system using Graphiti. Automatically extracts entities, facts, and their relationships from conversations, stores them with timestamps in a graph database, and retrieves relevant context for future conversations.
 author_url: https://github.com/Skyzi000
 repository_url: https://github.com/Skyzi000/open-webui-graphiti-memory
-version: 0.23.2
+version: 0.23.3
 requirements: graphiti-core
 
 Note on FalkorDB backend:
@@ -109,6 +109,11 @@ try:
     from open_webui.models.channels import Channels  # type: ignore
 except Exception:  # pragma: no cover - fallback for non-core environments
     Channels = None
+
+try:
+    from open_webui.utils.middleware import get_citation_ids  # type: ignore
+except Exception:  # pragma: no cover - fallback for non-core environments
+    get_citation_ids = None
 
 # Context variable to store user-specific headers for each async request
 # This ensures complete isolation between concurrent requests without locks
@@ -2283,6 +2288,7 @@ class Filter:
         __event_emitter__: Callable[[Any], Awaitable[None]],
         __metadata__: Optional[dict],
         filter_id: Optional[str] = None,
+        messages: Optional[list] = None,
     ) -> None:
         """
         Emit and clear any citation events queued for the current response.
@@ -2338,6 +2344,23 @@ class Filter:
             all_items.extend(redis_bucket)
         if memory_bucket:
             all_items.extend(memory_bucket.get("items", []))
+
+        if all_items and get_citation_ids is not None:
+            # Open WebUI numbers this turn's own sources in its metadata; the outlet's messages may not carry them yet
+            metadata = __metadata__ if __metadata__ is not None else {}
+            source_ids = metadata.setdefault("citation_source_ids", {})
+            for message in messages or []:
+                for source in (message.get("sources") or []) if isinstance(message, dict) else []:
+                    if isinstance(source, dict):
+                        try:
+                            get_citation_ids(dict(source), source_ids)
+                        except Exception as e:
+                            if self.valves.debug_print:
+                                print(f"Failed to number chat citation: {e}")
+            for event_payload in all_items:
+                data = event_payload.get("data")
+                if isinstance(data, dict):
+                    get_citation_ids(data, source_ids)
 
         # Emit all citations
         for event_payload in all_items:
@@ -4609,7 +4632,7 @@ window.addEventListener('resize', renderGraph, { passive: true });
                 print(f"Cached filter metadata: id={self._cached_filter_id}, name={self._cached_filter_name}")
 
         # Flush any pending citations immediately so they show up before long-running work
-        await self._flush_pending_citations(__event_emitter__, __metadata__, __id__)
+        await self._flush_pending_citations(__event_emitter__, __metadata__, __id__, body.get("messages"))
         filter_id_for_prefix = __id__ or "graphiti_memory"
 
         user_valves: Filter.UserValves = self.UserValves.model_validate((__user__ or {}).get("valves", {}))
