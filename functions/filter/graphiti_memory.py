@@ -4,7 +4,7 @@ author: Skyzi000
 description: Temporal knowledge graph-based memory system using Graphiti. Automatically extracts entities, facts, and their relationships from conversations, stores them with timestamps in a graph database, and retrieves relevant context for future conversations.
 author_url: https://github.com/Skyzi000
 repository_url: https://github.com/Skyzi000/open-webui-graphiti-memory
-version: 0.23.3
+version: 0.23.4
 requirements: graphiti-core
 
 Note on FalkorDB backend:
@@ -115,6 +115,11 @@ try:
 except Exception:  # pragma: no cover - fallback for non-core environments
     get_citation_ids = None
 
+try:
+    from open_webui.utils.middleware import add_file_context  # type: ignore
+except Exception:  # pragma: no cover - fallback for non-core environments
+    add_file_context = None
+
 # Context variable to store user-specific headers for each async request
 # This ensures complete isolation between concurrent requests without locks
 # Default is None, callers should always call .set() before use
@@ -129,29 +134,87 @@ async def maybe_await(value):
     return value
 
 
-# Same match as Open WebUI's /skills:create command, which replaces the whole user message
-SKILLS_CREATE_RE = re.compile(r"/skills:create(?:\s|$)", re.IGNORECASE)
+try:
+    from open_webui.utils.misc import FILE_CONTEXT_RE, is_user_text_part  # type: ignore
+except Exception:  # pragma: no cover - Open WebUI before 0.14.0, or outside Open WebUI
+    # Open WebUI 0.14.0 added this match for the attached-files block add_file_context puts before the user's text
+    FILE_CONTEXT_RE = re.compile(r"^<attached_files>\n.*?\n</attached_files>\n\n", re.DOTALL)
+
+    def is_user_text_part(item: object) -> bool:
+        return (
+            isinstance(item, dict) and item.get("type") == "text" and not FILE_CONTEXT_RE.fullmatch(item.get("text") or "")
+        )
+
+
+try:
+    from open_webui.utils.misc import get_content_from_message  # type: ignore
+    from open_webui.utils.skills import SKILLS_CREATE_RE  # type: ignore
+except Exception:  # pragma: no cover - Open WebUI before 0.11.4, which has no /skills:create command, or outside Open WebUI
+    get_content_from_message = SKILLS_CREATE_RE = None
+
+
+def stored_text(content: Any) -> str:
+    if isinstance(content, list):
+        return next(
+            (part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") == "text"),
+            "",
+        )
+    return content if isinstance(content, str) else ""
+
+
+def message_text(content: Any) -> Optional[str]:
+    """The user's own words in a message of the request: without the attached-files block Open WebUI puts in front of them."""
+    if isinstance(content, list):
+        return next((part.get("text") for part in content if is_user_text_part(part)), None)
+    return FILE_CONTEXT_RE.sub("", content) if isinstance(content, str) else None
+
+
+def request_text(message: dict, core_added_file_context: bool) -> str:
+    """The words of a message of the request. Open WebUI 0.12.0+ puts its attached-files block in front of the user messages, and only while its include_file_context flag is set; nothing else is left out."""
+    if core_added_file_context and message.get("role") == "user":
+        return message_text(message.get("content")) or ""
+    return stored_text(message.get("content")) or ""
+
+
+def open_webui_block_for(message: Optional[dict]) -> str:
+    """The attached-files block Open WebUI writes in front of a user message with these files; empty when it lists none."""
+    if add_file_context is None or not isinstance(message, dict):
+        return ""
+    try:
+        [prepared] = add_file_context([{"role": "user", "content": "", "files": message.get("files") or []}])
+    except Exception:
+        # An Open WebUI whose add_file_context changed must not have a delete command taken for the user's words
+        return ""
+    return prepared.get("content") or ""
+
+
+def own_words(content: Any, core_block: str) -> str:
+    if core_block:
+        if isinstance(content, str):
+            return content.removeprefix(core_block)
+        if isinstance(content, list):
+            for index, part in enumerate(content):
+                if isinstance(part, dict) and part.get("type") == "text":
+                    if part.get("text") == core_block:
+                        return stored_text(content[index + 1 :]) or ""
+                    break
+    return stored_text(content) or ""
 
 
 def is_skills_create_command(message: dict) -> bool:
-    content = message.get("content")
-    if isinstance(content, list):
-        content = next(
-            (part.get("text") for part in content if isinstance(part, dict) and part.get("type") == "text"),
-            None,
-        )
+    """Decided on the text Open WebUI itself reads: it sees through the attached-files block from 0.14.0 on, so an older Open WebUI sends the message on."""
+    if get_content_from_message is None:
+        return False
+    content = get_content_from_message(message)
     return isinstance(content, str) and bool(SKILLS_CREATE_RE.match(content.strip()))
 
 
 def with_appended_text(message: dict, addition: str) -> dict:
-    """Copy of the message with addition appended to its first text part, the one Open WebUI reads as the prompt."""
+    """Copy of the message with addition appended to the text Open WebUI reads as the prompt, after any attached-files block."""
     content = message.get("content")
     if not isinstance(content, list):
         return {**message, "content": f"{content}\n\n{addition}" if content else addition}
-    index = next(
-        (i for i, part in enumerate(content) if isinstance(part, dict) and part.get("type") == "text"),
-        None,
-    )
+    index = next((i for i, part in enumerate(content) if is_user_text_part(part)), None)
     if index is None:
         return {**message, "content": [*content, {"type": "text", "text": addition}]}
     text = content[index].get("text")
@@ -569,7 +632,7 @@ class Filter:
         
         memory_message_role: str = Field(
             default="user",
-            description="Role and position of the injected memory message: 'user' (default), 'system' or 'system_after'. 'user' appends it to the text of the latest user message; nothing is searched or injected when that message is a /skills:create command. 'system' inserts it as a system message just before the latest user message. 'system_after' inserts that system message right after the latest user message instead; standard Open WebUI then adds RAG context as a separate user message instead of adding it to the user's message, unless RAG_SYSTEM_CONTEXT is enabled. Open WebUI 0.8.11+ merges all system messages into one at the start of the conversation.",
+            description="Role and position of the injected memory message: 'user' (default), 'system' or 'system_after'. 'user' appends it to the text of the latest user message; nothing is searched or injected when that message is a /skills:create command. 'system' inserts it as a system message just before the latest user message. 'system_after' inserts that system message right after the latest user message instead; standard Open WebUI then adds RAG context as a separate user message instead of adding it to the user's message, unless RETRIEVAL_SYSTEM_CONTEXT is enabled. Open WebUI merges all system messages into one at the start of the conversation.",
         )
         
         forward_user_info_headers: str = Field(
@@ -1780,17 +1843,7 @@ class Filter:
         Returns:
             Extracted text content, or None if no text content found
         """
-        content = message.get("content")
-        
-        # Handle list format (with images)
-        if isinstance(content, list):
-            for item in content:
-                if isinstance(item, dict) and item.get("type") == "text":
-                    return item.get("text", "")
-            return ""  # No text found in list
-        
-        # Handle string format
-        return content if isinstance(content, str) else ""
+        return stored_text(message.get("content")) or ""
     
     def _truncate_text_middle(self, text: str, max_length: int) -> str:
         """
@@ -1823,6 +1876,7 @@ class Filter:
         messages: list[dict],
         history_turns: int,
         max_chars: int,
+        core_added_file_context: bool,
     ) -> Optional[str]:
         """
         Build a chronological snippet of the most recent conversation turns for Graphiti search.
@@ -1832,6 +1886,7 @@ class Filter:
             history_turns: Number of user/assistant messages to include. Values <= 0 include all.
             max_chars: Character budget. When exceeded, the oldest message being added is truncated
                        (keeping first and last parts) to fit within the budget.
+            core_added_file_context: Whether Open WebUI put its attached-files block in front of the user messages.
         
         Returns:
             String formatted as alternating "User：..." / "Assistant：..." blocks, or None if no user turn found.
@@ -1861,7 +1916,7 @@ class Filter:
                     continue
                 is_latest_user = False
             
-            text = self._get_content_from_message(message)
+            text = request_text(message, core_added_file_context)
             if text is None or len(text) == 0:
                 if is_latest_user:
                     # Latest user message has no text, treat as missing to match previous behavior
@@ -4179,11 +4234,30 @@ window.addEventListener('resize', renderGraph, { passive: true });
         
         # Check for delete command BEFORE any other processing
         messages = body.get("messages", [])
+        # Open WebUI 0.12.0+ sets this flag before the inlets run, and adds its attached-files block to user messages only then
+        core_added_file_context = bool((__metadata__ or {}).get("include_file_context"))
         if messages and user_valves.enable_delete_command:
             last_message = messages[-1]
             if last_message.get("role") == "user":
-                content = self._get_content_from_message(last_message)
-                if content and content.startswith("/graphiti-delete-entity "):
+                command = "/graphiti-delete-entity "
+                raw_content = last_message.get("content")
+                content = stored_text(raw_content) or ""
+                original = (__metadata__ or {}).get("user_message")
+                if (
+                    not content.startswith(command)
+                    and core_added_file_context
+                    and not (__metadata__ or {}).get("task")
+                    and isinstance(original, dict)
+                ):
+                    candidate = own_words(raw_content, open_webui_block_for(original))
+                    original_text = stored_text(original.get("content")) or ""
+                    if (
+                        candidate.startswith(command)
+                        and original_text.startswith(command)
+                        and candidate[len(command) :].strip() == original_text[len(command) :].strip()
+                    ):
+                        content = candidate
+                if content.startswith(command):
                     return await self._handle_delete_command(
                         body=body,
                         content=content,
@@ -4281,6 +4355,7 @@ window.addEventListener('resize', renderGraph, { passive: true });
             messages,
             history_turns,
             max_length,
+            core_added_file_context,
         )
         
         if not search_source_text:
