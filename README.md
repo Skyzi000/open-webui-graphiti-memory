@@ -4,7 +4,7 @@
 
 ## Overview
 
-This extension provides **temporal knowledge graph-based memory** for Open WebUI, powered by [Graphiti](https://github.com/getzep/graphiti). The core implementation is a Filter that runs inside Open WebUI, and the same logic can optionally be hosted via the Pipelines framework (still operating in “filter” mode) when you prefer to run it in a separate process.
+This extension provides **temporal knowledge graph-based memory** for Open WebUI, powered by [Graphiti](https://github.com/getzep/graphiti). The core implementation is a Filter that runs inside Open WebUI.
 
 ### Key Benefits
 
@@ -14,7 +14,6 @@ This extension provides **temporal knowledge graph-based memory** for Open WebUI
 - **Multi-User Isolation**: Each user has their own isolated memory space
 - **Rich Citations**: Interactive HTML citation cards with graph visualizations
 - **Distributed Support**: Redis integration for multi-instance deployments
-- **Flexible Deployment**: Choose between integrated Filter or standalone Pipeline based on your needs
 
 ## Components
 
@@ -138,7 +137,7 @@ Choose one of the following installation methods:
 
 ### Default: Filter Installation (Recommended)
 
-**Best for:** Most deployments, including production. If you need to run the same logic in the Pipelines service, copy `graphiti/pipelines/graphiti_memory_pipeline.py` to your pipelines folder (runs in the same filter mode).
+**Best for:** Most deployments, including production.
 
 #### 1. Install Graph Database
 
@@ -279,12 +278,9 @@ Users can customize their experience:
 
 ## Optional: Pipeline Hosting
 
-`pipelines/graphiti_memory_pipeline.py` is an older copy of the filter logic that can run under the Pipelines service as a "filter"-type pipeline. It does not have the Filter's later changes; for example, it still injects memories as a system message by default and has no `system_after` option.  
-To use this pipeline version, enter the following GitHub Raw URL in **Admin Settings → Pipelines**.
+**Discontinued:** The pipeline version is no longer maintained. Open WebUI has also deprecated [Pipelines](https://github.com/open-webui/pipelines#readme) itself.
 
-```text
-https://raw.githubusercontent.com/Skyzi000/open-webui-graphiti-memory/main/pipelines/graphiti_memory_pipeline.py
-```
+`pipelines/graphiti_memory_pipeline.py` is an older copy of the filter logic that can run under the Pipelines service as a "filter"-type pipeline. It does not have the Filter's later changes; for example, it still injects memories as a system message by default and has no `system_after` option.
 
 **Important pipeline limitations:** Open WebUI currently does not pass per-user `UserValves` or `__event_emitter__` callbacks into pipelines. As a result, unlike the Filter version, the Pipeline version always falls back to the default user settings defined in the script, and the live status display is also unavailable. If you need per-user customization or status display, deploy the filter variant instead of the pipeline.
 
